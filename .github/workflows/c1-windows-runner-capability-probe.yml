@@ -1,0 +1,206 @@
+name: C1 Windows Runner Capability Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capability-probe:
+    name: Read-only runner capability report
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Collect capability report
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          function Report-Tool([string]$Name, [string]$Path) {
+            if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+              Write-Output "$Name=NOT_FOUND"
+              return
+            }
+            $file = Get-Item -LiteralPath $Path
+            Write-Output "$Name=AVAILABLE path=$($file.FullName) version=$($file.VersionInfo.FileVersion)"
+          }
+
+          Write-Output '=== Runner identity ==='
+          $os = Get-CimInstance Win32_OperatingSystem
+          $computer = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          Write-Output "OS=$($os.Caption) version=$($os.Version) build=$($os.BuildNumber)"
+          Write-Output "OSArchitecture=$($os.OSArchitecture) runnerOS=$env:RUNNER_OS runnerArch=$env:RUNNER_ARCH"
+          Write-Output "RunnerImageOS=$env:ImageOS RunnerImageVersion=$env:ImageVersion"
+          Write-Output "PowerShell=$($PSVersionTable.PSVersion)"
+          Write-Output "CPU=$($cpu.Name.Trim()) logicalProcessors=$($computer.NumberOfLogicalProcessors)"
+          Write-Output "RAM_GB_total=$([math]::Round($computer.TotalPhysicalMemory / 1GB, 1)) RAM_GB_available=$([math]::Round(($os.FreePhysicalMemory * 1KB) / 1GB, 1))"
+          Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+            Write-Output "Disk=$($_.DeviceID) filesystem=$($_.FileSystem) free_GB=$([math]::Round($_.FreeSpace / 1GB, 1)) total_GB=$([math]::Round($_.Size / 1GB, 1))"
+          }
+
+          Write-Output '=== Administrator and runner context ==='
+          try {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+            Write-Output "AdministratorTokenElevated=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          } catch {
+            Write-Output 'AdministratorTokenElevated=UNKNOWN'
+          }
+          Write-Output "GitHubActions=$env:GITHUB_ACTIONS RunnerEnvironment=$env:RUNNER_ENVIRONMENT"
+          if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+            Write-Output 'RunnerDisposal=DOCUMENTED: GitHub-hosted runner is a per-job VM discarded after the job; not independently tested'
+          } else {
+            Write-Output 'RunnerDisposal=UNKNOWN'
+          }
+          Write-Output 'Administrator status does not establish kernel-driver privileges.'
+
+          Write-Output '=== Virtualization and isolation ==='
+          Write-Output "HypervisorPresent=$($computer.HypervisorPresent)"
+          Write-Output "CPUVirtualizationFirmwareEnabled=$($cpu.VirtualizationFirmwareEnabled) VMMonitorModeExtensions=$($cpu.VMMonitorModeExtensions) SLAT=$($cpu.SecondLevelAddressTranslationExtensions)"
+          foreach ($commandName in 'Get-VM', 'Get-VMHost') {
+            $command = Get-Command $commandName -ErrorAction SilentlyContinue | Select-Object -First 1
+            Write-Output "$commandName=$(if ($command) { 'AVAILABLE' } else { 'NOT_FOUND' })"
+          }
+          if (Get-Command Get-VM -ErrorAction SilentlyContinue) {
+            try {
+              $vmCount = @(Get-VM -ErrorAction Stop).Count
+              Write-Output "ExistingHyperVVMInventory=AVAILABLE count=$vmCount"
+            } catch {
+              Write-Output 'ExistingHyperVVMInventory=UNKNOWN'
+            }
+          } else {
+            Write-Output 'ExistingHyperVVMInventory=UNAVAILABLE'
+          }
+          if (Get-Command Get-WindowsOptionalFeature -ErrorAction SilentlyContinue) {
+            foreach ($feature in 'Microsoft-Hyper-V-All', 'HypervisorPlatform', 'VirtualMachinePlatform', 'Containers-DisposableClientVM') {
+              try {
+                $state = Get-WindowsOptionalFeature -Online -FeatureName $feature -ErrorAction Stop
+                Write-Output "WindowsFeature=$feature state=$($state.State)"
+              } catch {
+                Write-Output "WindowsFeature=$feature state=UNKNOWN"
+              }
+            }
+          } else {
+            Write-Output 'WindowsFeatureQuery=UNAVAILABLE'
+          }
+          Write-Output 'NestedVirtualization=UNKNOWN; not enabled or experimentally tested'
+
+          Write-Output '=== Driver development toolchain ==='
+          $kitRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstalls = @()
+          if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $vsInstalls = @(& $vswhere -products '*' -property installationPath 2>$null)
+          }
+          $clPaths = @()
+          $msbuildPaths = @()
+          foreach ($install in $vsInstalls) {
+            $msvcRoot = Join-Path $install 'VC\Tools\MSVC'
+            if (Test-Path -LiteralPath $msvcRoot) {
+              foreach ($version in Get-ChildItem -LiteralPath $msvcRoot -Directory -ErrorAction SilentlyContinue) {
+                $clPaths += Join-Path $version.FullName 'bin\Hostx64\x64\cl.exe'
+              }
+            }
+            $msbuildPaths += Join-Path $install 'MSBuild\Current\Bin\MSBuild.exe'
+          }
+          $clCommand = Get-Command cl.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($clCommand) { $clPaths += $clCommand.Source }
+          $msbuildCommand = Get-Command msbuild.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($msbuildCommand) { $msbuildPaths += $msbuildCommand.Source }
+          $clPaths = @($clPaths | Select-Object -Unique | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+          $msbuildPaths = @($msbuildPaths | Select-Object -Unique | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+          if ($clPaths.Count) { foreach ($path in $clPaths) { Report-Tool 'MSVCCompiler' $path } } else { Write-Output 'MSVCCompiler=NOT_FOUND' }
+          if ($msbuildPaths.Count) { foreach ($path in $msbuildPaths) { Report-Tool 'MSBuild' $path } } else { Write-Output 'MSBuild=NOT_FOUND' }
+
+          $includeRoot = Join-Path $kitRoot 'Include'
+          $libRoot = Join-Path $kitRoot 'Lib'
+          $sdkVersions = @()
+          if (Test-Path -LiteralPath $includeRoot) {
+            $sdkVersions = @(Get-ChildItem -LiteralPath $includeRoot -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+          }
+          if ($sdkVersions.Count) { Write-Output "WindowsSDK=AVAILABLE versions=$($sdkVersions -join ',')" } else { Write-Output 'WindowsSDK=NOT_FOUND' }
+          $wdkFound = $false
+          $wdkPartial = $false
+          foreach ($version in $sdkVersions) {
+            $header = Join-Path $includeRoot "$version\km\fltKernel.h"
+            $library = Join-Path $libRoot "$version\km\x64\FltMgr.lib"
+            $hasHeader = Test-Path -LiteralPath $header -PathType Leaf
+            $hasLibrary = Test-Path -LiteralPath $library -PathType Leaf
+            if ($hasHeader -and $hasLibrary) {
+              $wdkFound = $true
+              Write-Output "WDK=AVAILABLE version=$version fltKernel.h=$hasHeader FltMgr.lib=$hasLibrary"
+            } elseif ($hasHeader -or $hasLibrary) {
+              $wdkPartial = $true
+              Write-Output "WDK=PARTIAL version=$version fltKernel.h=$hasHeader FltMgr.lib=$hasLibrary"
+            }
+          }
+          if (-not $wdkFound -and -not $wdkPartial) { Write-Output 'WDK=NOT_FOUND (no fltKernel.h or FltMgr.lib under Windows Kits)' }
+
+          foreach ($tool in 'Inf2Cat.exe', 'SignTool.exe', 'TraceFmt.exe') {
+            $found = @()
+            $binRoot = Join-Path $kitRoot 'bin'
+            if (Test-Path -LiteralPath $binRoot) {
+              foreach ($version in Get-ChildItem -LiteralPath $binRoot -Directory -ErrorAction SilentlyContinue) {
+                foreach ($arch in 'x64', 'x86') {
+                  $candidate = Join-Path $version.FullName "$arch\$tool"
+                  if (Test-Path -LiteralPath $candidate -PathType Leaf) { $found += $candidate }
+                }
+              }
+            }
+            if ($found.Count) { foreach ($path in $found) { Report-Tool $tool $path } } else { Write-Output "$tool=NOT_FOUND" }
+          }
+          $debuggers = @(
+            (Join-Path $kitRoot 'Debuggers\x64\windbg.exe'),
+            (Join-Path $kitRoot 'Debuggers\x64\kd.exe'),
+            (Join-Path $kitRoot 'Debuggers\x64\cdb.exe')
+          )
+          $debuggerFound = $false
+          foreach ($path in $debuggers) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Report-Tool 'Debugger' $path; $debuggerFound = $true }
+          }
+          foreach ($tool in 'windbg.exe', 'kd.exe', 'cdb.exe') {
+            $command = Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($command) { Report-Tool 'Debugger' $command.Source; $debuggerFound = $true }
+          }
+          if (-not $debuggerFound) { Write-Output 'Debugger=NOT_FOUND' }
+
+          Write-Output '=== Driver testing capability (queries only) ==='
+          try {
+            $driverCount = (Get-CimInstance Win32_SystemDriver -ErrorAction Stop | Measure-Object).Count
+            Write-Output "DriverServiceQuery=AVAILABLE count=$driverCount"
+          } catch {
+            Write-Output 'DriverServiceQuery=FAILED_OR_DENIED'
+          }
+          $flt = Get-Command fltmc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($flt) {
+            foreach ($operation in 'filters', 'instances') {
+              $null = & $flt.Source $operation 2>&1
+              Write-Output "FltmcQuery_$operation=$(if ($LASTEXITCODE -eq 0) { 'SUCCESS' } else { "FAILED exit=$LASTEXITCODE" })"
+            }
+          } else {
+            Write-Output 'Fltmc=NOT_FOUND'
+          }
+          $bcd = Get-Command bcdedit.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($bcd) {
+            $boot = @(& $bcd.Source /enum '{current}' 2>$null)
+            $bootExit = $LASTEXITCODE
+            $testSigning = @($boot | Where-Object { $_ -match '^\s*testsigning\s+' })
+            Write-Output "BootConfigurationQuery=$(if ($bootExit -eq 0) { 'SUCCESS' } else { "FAILED exit=$bootExit" })"
+            Write-Output "TestSigningState=$(if ($testSigning.Count) { ($testSigning -join ';').Trim() } elseif ($bootExit -eq 0) { 'not listed; no default inferred' } else { 'UNKNOWN' })"
+          } else {
+            Write-Output 'BootConfigurationQuery=NOT_TESTED (bcdedit unavailable)'
+            Write-Output 'TestSigningState=UNKNOWN'
+          }
+          try {
+            $guard = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+            Write-Output "CodeIntegrityStatus=AVAILABLE ciPolicy=$($guard.CodeIntegrityPolicyEnforcementStatus) userModeCiPolicy=$($guard.UsermodeCodeIntegrityPolicyEnforcementStatus)"
+          } catch {
+            Write-Output 'CodeIntegrityStatus=UNKNOWN'
+          }
+          Write-Output 'KernelDriverInstallation=NOT_TESTED'
+          Write-Output 'KernelDriverExecution=NOT_TESTED'
+          Write-Output 'SigningInAuthorizedTestSetup=UNKNOWN; no signing attempted or credentials inspected'
+          Write-Output 'RebootOrLifecycleControl=NOT_TESTED; no reboot attempted'
+          Write-Output 'Windows11GuestCreation=NOT_TESTED; no VM or VHD created'
